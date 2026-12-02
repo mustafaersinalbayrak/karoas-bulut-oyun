@@ -1,7 +1,12 @@
 from typing import Any
 
 from app.modules.module_1.base import GameBase, GameStatus
-from app.modules.module_1.exceptions import InvalidGameDataError
+from app.modules.module_1.exceptions import (
+    GameNotPlayableError,
+    InvalidGameDataError,
+    InvalidTierError,
+)
+from app.modules.module_1.repository import CatalogRepository
 
 
 # Tek oyunculu hikaye ve bölüm tabanlı oyunları temsil eden alt sınıf
@@ -342,3 +347,152 @@ class VirtualRealityGame(GameBase):
             play_count=data.get("play_count", 0),
             status=cls._parse_status(data.get("status", GameStatus.DRAFT)),
         )
+
+
+# Katalog iş kurallarını, erişim kontrolünü ve kaynak hesaplamalarını yöneten servis sınıfı
+class CatalogService:
+    TIER_HIERARCHY: dict[str, int] = {
+        "basic": 1,
+        "premium": 2,
+        "family": 3,
+    }
+
+    # Katalog servisini verilen depo veya yeni bir boş depo ile başlatır
+    def __init__(self, repository: CatalogRepository | None = None) -> None:
+        if repository is not None and not isinstance(repository, CatalogRepository):
+            raise InvalidGameDataError(
+                "repository", "CatalogRepository örneği bekleniyor"
+            )
+        self._repository = repository if repository is not None else CatalogRepository()
+
+    # Servisin kullandığı katalog deposunu döndürür
+    @property
+    def repository(self) -> CatalogRepository:
+        return self._repository
+
+    # Yeni bir oyunu doğrulayarak katalog deposuna kaydeder
+    def register_game(self, game: GameBase) -> GameBase:
+        return self._repository.add(game)
+
+    # Belirtilen oyunu yayına alır
+    def publish_game(self, game_id: str) -> GameBase:
+        game = self._repository.get_by_id(game_id)
+        game.status = GameStatus.PUBLISHED
+        return game
+
+    # Belirtilen oyunu bakım moduna geçirir
+    def set_maintenance(self, game_id: str) -> GameBase:
+        game = self._repository.get_by_id(game_id)
+        game.status = GameStatus.MAINTENANCE
+        return game
+
+    # Belirtilen oyunu katalogdan kalıcı olarak kaldırılmış durumuna çeker
+    def remove_game(self, game_id: str) -> GameBase:
+        game = self._repository.get_by_id(game_id)
+        game.status = GameStatus.REMOVED
+        return game
+
+    # Kullanıcının paket seviyesine göre oyuna erişip erişemeyeceğini kontrol eder
+    def can_user_access(self, game_id: str, user_tier: str) -> bool:
+        user_rank = self._validate_tier_rank(user_tier)
+        game = self._repository.get_by_id(game_id)
+        if not game.is_playable():
+            return False
+        required_rank = self.TIER_HIERARCHY[game.min_tier]
+        return user_rank >= required_rank
+
+    # Yayın ve abonelik kurallarını denetleyerek oyun oturumu başlatır
+    def launch_session(self, game_id: str, user_tier: str = "basic") -> dict[str, Any]:
+        user_rank = self._validate_tier_rank(user_tier)
+        game = self._repository.get_by_id(game_id)
+        if not game.is_playable():
+            raise GameNotPlayableError(game.game_id, game.status.value)
+        required_rank = self.TIER_HIERARCHY[game.min_tier]
+        if user_rank < required_rank:
+            raise InvalidTierError(user_tier, (game.min_tier, "family"))
+        updated_plays = game.increment_play_count()
+        resources = game.calculate_resource_requirement()
+        return {
+            "game_id": game.game_id,
+            "title": game.title,
+            "game_type": game.__class__.__name__,
+            "user_tier": user_tier.strip().lower(),
+            "play_count": updated_plays,
+            "allocated_resources": resources,
+        }
+
+    # Farklı oyun türleri için toplam sunucu kaynak gereksinimini çok biçimli hesaplar
+    def calculate_total_resource_footprint(
+        self, only_published: bool = True
+    ) -> dict[str, Any]:
+        games = (
+            self._repository.filter_by_status(GameStatus.PUBLISHED)
+            if only_published
+            else self._repository.list_all()
+        )
+        total_cpu = 0
+        total_ram = 0
+        total_bandwidth = 0
+        by_type: dict[str, int] = {}
+        for game in games:
+            req = game.calculate_resource_requirement()
+            total_cpu += req["cpu_cores"]
+            total_ram += req["ram_gb"]
+            total_bandwidth += req["network_bandwidth_mbps"]
+            type_name = game.__class__.__name__
+            by_type[type_name] = by_type.get(type_name, 0) + 1
+        return {
+            "evaluated_games": len(games),
+            "total_cpu_cores": total_cpu,
+            "total_ram_gb": total_ram,
+            "total_bandwidth_mbps": total_bandwidth,
+            "breakdown_by_type": by_type,
+        }
+
+    # Oyun başlığında büyük-küçük harf duyarsız kelime araması yapar
+    def search_by_title(self, keyword: str) -> list[GameBase]:
+        if not isinstance(keyword, str) or not keyword.strip():
+            raise InvalidGameDataError("keyword", "Arama kelimesi boş olamaz")
+        query = keyword.strip().lower()
+        return [
+            game
+            for game in self._repository.list_all()
+            if query in game.title.lower()
+        ]
+
+    # Oynanma sayısına göre en popüler oyunları azalan sırada döndürür
+    def get_popular_games(
+        self, limit: int = 5, only_published: bool = True
+    ) -> list[GameBase]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise InvalidGameDataError("limit", "Liste sınırı en az 1 olmalıdır")
+        pool = (
+            self._repository.filter_by_status(GameStatus.PUBLISHED)
+            if only_published
+            else self._repository.list_all()
+        )
+        ranked = sorted(pool, key=lambda g: g.play_count, reverse=True)
+        return ranked[:limit]
+
+    # Katalogdaki oyunların durum, tür ve toplam oynanma özetini üretir
+    def get_catalog_summary(self) -> dict[str, Any]:
+        all_games = self._repository.list_all()
+        total_plays = sum(game.play_count for game in all_games)
+        return {
+            "total_games": len(all_games),
+            "status_counts": self._repository.count_by_status(),
+            "total_play_count": total_plays,
+            "resource_footprint": self.calculate_total_resource_footprint(
+                only_published=True
+            ),
+        }
+
+    # Abonelik paket adını doğrulayıp yetki seviyesi puanını döndürür
+    @classmethod
+    def _validate_tier_rank(cls, tier: str) -> int:
+        if not isinstance(tier, str):
+            raise InvalidTierError(str(tier), GameBase.VALID_TIERS)
+        cleaned = tier.strip().lower()
+        if cleaned not in cls.TIER_HIERARCHY:
+            raise InvalidTierError(cleaned, GameBase.VALID_TIERS)
+        return cls.TIER_HIERARCHY[cleaned]
