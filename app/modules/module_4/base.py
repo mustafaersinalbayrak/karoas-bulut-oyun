@@ -1,7 +1,12 @@
 from abc import ABC, abstractmethod
 from enum import Enum
 
-from .exceptions import InvalidAchievementPointsError
+from .exceptions import (
+    AchievementAlreadyUnlockedError,
+    InvalidAchievementIdError,
+    InvalidAchievementPointsError,
+    InvalidAchievementStateError,
+)
 
 
 class AchievementStatus(Enum):
@@ -11,13 +16,20 @@ class AchievementStatus(Enum):
     REVOKED = "revoked"
 
 
+_SONRAKI_DURUM = {
+    AchievementStatus.LOCKED: AchievementStatus.IN_PROGRESS,
+    AchievementStatus.IN_PROGRESS: AchievementStatus.UNLOCKED,
+    AchievementStatus.UNLOCKED: AchievementStatus.REVOKED,
+}
+
+
 class AchievementBase(ABC):
     def __init__(
         self, achievement_id: str, player_id: str, game_id: str, points: int
     ) -> None:
-        self._basarim_kimligi = achievement_id
-        self._oyuncu_kimligi = player_id
-        self._oyun_kimligi = game_id
+        self._basarim_kimligi = self._kimligi_dogrula(achievement_id, "Başarım")
+        self._oyuncu_kimligi = self._kimligi_dogrula(player_id, "Oyuncu")
+        self._oyun_kimligi = self._kimligi_dogrula(game_id, "Oyun")
         self.points = points
         self._durum = AchievementStatus.LOCKED
 
@@ -45,6 +57,28 @@ class AchievementBase(ABC):
     @property
     def status(self) -> AchievementStatus:
         return self._durum
+
+    @status.setter
+    def status(self, yeni_durum: AchievementStatus) -> None:
+        if not isinstance(yeni_durum, AchievementStatus):
+            raise InvalidAchievementStateError("Geçerli bir başarım durumu seçilmeli.")
+
+        onceki_durum = self._durum
+        if onceki_durum is yeni_durum is AchievementStatus.UNLOCKED:
+            raise AchievementAlreadyUnlockedError("Bu başarım zaten açılmış.")
+
+        if _SONRAKI_DURUM.get(onceki_durum) is not yeni_durum:
+            raise InvalidAchievementStateError(
+                f"{onceki_durum.value} durumundan {yeni_durum.value} durumuna geçilemez."
+            )
+
+        self._durum = yeni_durum
+
+    @staticmethod
+    def _kimligi_dogrula(kimlik: str, alan: str) -> str:
+        if not isinstance(kimlik, str) or not kimlik.strip():
+            raise InvalidAchievementIdError(f"{alan} kimliği boş olmayan metin olmalı.")
+        return kimlik
 
     @staticmethod
     def validate_points(points: int) -> None:
