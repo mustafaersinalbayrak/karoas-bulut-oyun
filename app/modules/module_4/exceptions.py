@@ -16,3 +16,7 @@ class InvalidAchievementStateError(AchievementError, ValueError):
 
 class AchievementAlreadyUnlockedError(InvalidAchievementStateError):
     pass
+
+
+class InvalidAchievementRuleError(AchievementError, ValueError):
+    pass
