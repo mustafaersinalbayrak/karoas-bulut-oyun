@@ -1,7 +1,12 @@
 import unittest
 
 from app.modules.module_4.base import AchievementBase, AchievementStatus
-from app.modules.module_4.exceptions import InvalidAchievementPointsError
+from app.modules.module_4.exceptions import (
+    AchievementAlreadyUnlockedError,
+    InvalidAchievementIdError,
+    InvalidAchievementPointsError,
+    InvalidAchievementStateError,
+)
 
 
 class OrnekBasarim(AchievementBase):
@@ -46,3 +51,61 @@ class BasarimTemelSinifTestleri(unittest.TestCase):
             basarim.points = 0
 
         self.assertEqual(basarim.points, 10)
+
+    def test_gecersiz_kimlikler_hata_verir(self):
+        for alan in ("achievement_id", "player_id", "game_id"):
+            for gecersiz_kimlik in ("", " \t", 42, None):
+                with self.subTest(alan=alan, kimlik=gecersiz_kimlik):
+                    kimlikler = {"achievement_id": "a1", "player_id": "p1", "game_id": "g1"}
+                    kimlikler[alan] = gecersiz_kimlik
+                    with self.assertRaises(InvalidAchievementIdError):
+                        OrnekBasarim(points=10, **kimlikler)
+
+    def test_basarim_sirayla_acilip_geri_alinabilir(self):
+        basarim = OrnekBasarim("a1", "p1", "g1", 10)
+
+        basarim.status = AchievementStatus.IN_PROGRESS
+        self.assertIs(basarim.status, AchievementStatus.IN_PROGRESS)
+        basarim.status = AchievementStatus.UNLOCKED
+        self.assertIs(basarim.status, AchievementStatus.UNLOCKED)
+        basarim.status = AchievementStatus.REVOKED
+        self.assertIs(basarim.status, AchievementStatus.REVOKED)
+
+    def test_kilitli_basarim_dogrudan_acilamaz(self):
+        basarim = OrnekBasarim("a1", "p1", "g1", 10)
+
+        with self.assertRaises(InvalidAchievementStateError):
+            basarim.status = AchievementStatus.UNLOCKED
+
+        self.assertIs(basarim.status, AchievementStatus.LOCKED)
+
+    def test_durum_olarak_metin_atanamaz(self):
+        basarim = OrnekBasarim("a1", "p1", "g1", 10)
+
+        with self.assertRaises(InvalidAchievementStateError):
+            basarim.status = "in_progress"
+
+        self.assertIs(basarim.status, AchievementStatus.LOCKED)
+
+    def test_ayni_basarim_ikinci_kez_acilamaz(self):
+        basarim = OrnekBasarim("a1", "p1", "g1", 10)
+        basarim.status = AchievementStatus.IN_PROGRESS
+        basarim.status = AchievementStatus.UNLOCKED
+
+        with self.assertRaises(AchievementAlreadyUnlockedError):
+            basarim.status = AchievementStatus.UNLOCKED
+
+        self.assertIs(basarim.status, AchievementStatus.UNLOCKED)
+
+    def test_geri_alinan_basarimin_durumu_degisemez(self):
+        basarim = OrnekBasarim("a1", "p1", "g1", 10)
+        basarim.status = AchievementStatus.IN_PROGRESS
+        basarim.status = AchievementStatus.UNLOCKED
+        basarim.status = AchievementStatus.REVOKED
+
+        for yeni_durum in AchievementStatus:
+            with self.subTest(durum=yeni_durum):
+                with self.assertRaises(InvalidAchievementStateError):
+                    basarim.status = yeni_durum
+
+        self.assertIs(basarim.status, AchievementStatus.REVOKED)
