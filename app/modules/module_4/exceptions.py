@@ -20,3 +20,15 @@ class AchievementAlreadyUnlockedError(InvalidAchievementStateError):
 
 class InvalidAchievementRuleError(AchievementError, ValueError):
     pass
+
+
+class DuplicateAchievementError(AchievementError, ValueError):
+    pass
+
+
+class AchievementNotFoundError(AchievementError, LookupError):
+    pass
+
+
+class InvalidAchievementRecordError(AchievementError, TypeError):
+    pass

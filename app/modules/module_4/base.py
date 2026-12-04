@@ -27,9 +27,9 @@ class AchievementBase(ABC):
     def __init__(
         self, achievement_id: str, player_id: str, game_id: str, points: int
     ) -> None:
-        self._basarim_kimligi = self._kimligi_dogrula(achievement_id, "Başarım")
-        self._oyuncu_kimligi = self._kimligi_dogrula(player_id, "Oyuncu")
-        self._oyun_kimligi = self._kimligi_dogrula(game_id, "Oyun")
+        self._basarim_kimligi = self.validate_id(achievement_id, "Başarım")
+        self._oyuncu_kimligi = self.validate_id(player_id, "Oyuncu")
+        self._oyun_kimligi = self.validate_id(game_id, "Oyun")
         self.points = points
         self._durum = AchievementStatus.LOCKED
 
@@ -75,7 +75,7 @@ class AchievementBase(ABC):
         self._durum = yeni_durum
 
     @staticmethod
-    def _kimligi_dogrula(kimlik: str, alan: str) -> str:
+    def validate_id(kimlik: str, alan: str) -> str:
         if not isinstance(kimlik, str) or not kimlik.strip():
             raise InvalidAchievementIdError(f"{alan} kimliği boş olmayan metin olmalı.")
         return kimlik
