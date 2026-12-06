@@ -60,6 +60,10 @@ class AchievementBase(ABC):
 
     @status.setter
     def status(self, yeni_durum: AchievementStatus) -> None:
+        self.validate_status_transition(yeni_durum)
+        self._durum = yeni_durum
+
+    def validate_status_transition(self, yeni_durum: AchievementStatus) -> None:
         if not isinstance(yeni_durum, AchievementStatus):
             raise InvalidAchievementStateError("Geçerli bir başarım durumu seçilmeli.")
 
@@ -71,8 +75,6 @@ class AchievementBase(ABC):
             raise InvalidAchievementStateError(
                 f"{onceki_durum.value} durumundan {yeni_durum.value} durumuna geçilemez."
             )
-
-        self._durum = yeni_durum
 
     @staticmethod
     def validate_id(kimlik: str, alan: str) -> str:

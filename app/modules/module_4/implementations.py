@@ -1,7 +1,8 @@
 from fractions import Fraction
 
 from .base import AchievementBase, AchievementStatus
-from .exceptions import InvalidAchievementRuleError
+from .exceptions import AchievementConditionNotMetError, InvalidAchievementRuleError
+from .repository import AchievementRepository
 
 
 def _tam_sayi_en_az(deger: object, alt_sinir: int) -> bool:
@@ -150,3 +151,39 @@ class SocialAchievement(AchievementBase):
 
     def calculate_awarded_points(self) -> int:
         return self.points if self.status is AchievementStatus.UNLOCKED else 0
+
+
+class AchievementService:
+    def __init__(self, repository: AchievementRepository | None = None) -> None:
+        self._depo = AchievementRepository() if repository is None else repository
+
+    def add_achievement(self, achievement: AchievementBase) -> AchievementBase:
+        self._depo.add(achievement)
+        return achievement
+
+    def start_progress(self, achievement_id: str) -> AchievementBase:
+        basarim = self._depo.get_by_id(achievement_id)
+        basarim.status = AchievementStatus.IN_PROGRESS
+        return basarim
+
+    def unlock_achievement(self, achievement_id: str, context: dict) -> AchievementBase:
+        basarim = self._depo.get_by_id(achievement_id)
+        basarim.validate_status_transition(AchievementStatus.UNLOCKED)
+        if not isinstance(context, dict):
+            raise InvalidAchievementRuleError("Başarım bilgileri sözlük olarak verilmeli.")
+        if not basarim.check_unlock_condition(context):
+            raise AchievementConditionNotMetError(f"{achievement_id} için açılma koşulu sağlanmadı.")
+        basarim.status = AchievementStatus.UNLOCKED
+        return basarim
+
+    def revoke_achievement(self, achievement_id: str) -> AchievementBase:
+        basarim = self._depo.get_by_id(achievement_id)
+        basarim.status = AchievementStatus.REVOKED
+        return basarim
+
+    def calculate_total_points(self, player_id: str) -> int:
+        return sum(
+            basarim.calculate_awarded_points()
+            for basarim in self._depo.filter_by_player(player_id)
+            if basarim.status is AchievementStatus.UNLOCKED
+        )

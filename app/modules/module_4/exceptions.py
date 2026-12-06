@@ -32,3 +32,7 @@ class AchievementNotFoundError(AchievementError, LookupError):
 
 class InvalidAchievementRecordError(AchievementError, TypeError):
     pass
+
+
+class AchievementConditionNotMetError(AchievementError, ValueError):
+    pass
