@@ -1,7 +1,17 @@
-from typing import Any
+from __future__ import annotations
+from typing import Any, TYPE_CHECKING
 
 from app.modules.module_2.base import GameSessionBase, SessionStatus
-from app.modules.module_2.exceptions import SessionValidationError
+from app.modules.module_2.exceptions import (
+    ConcurrentSessionError,
+    GameNotPlayableError,
+    InsufficientSubscriptionError,
+    InvalidSessionStateError,
+    SessionValidationError,
+)
+
+if TYPE_CHECKING:
+    from app.modules.module_2.repository import SessionRepository
 
 
 # Standart çözünürlükte çalışan temel bulut oyun oturumu alt sınıfı.
@@ -306,3 +316,243 @@ class LowLatencySession(GameSessionBase):
             edge_region=data.get("edge_region", "tr-istanbul"),
             created_at=data.get("created_at"),
         )
+
+
+# Oturum yaşam döngüsü, maliyet analizi ve modüller arası entegrasyonu yöneten servis sınıfı.
+class SessionService:
+    # Depo nesnesi ve oyuncu başı eş zamanlı oturum limiti ile servisi başlatır.
+    def __init__(
+        self,
+        repository: SessionRepository | None = None,
+        max_concurrent_per_player: int = 1,
+    ) -> None:
+        if repository is None:
+            from app.modules.module_2.repository import SessionRepository as DefaultRepo
+            repository = DefaultRepo()
+        if isinstance(max_concurrent_per_player, bool) or max_concurrent_per_player < 1:
+            raise SessionValidationError("max_concurrent_per_player", "En az 1 olmalıdır.")
+        self._repository = repository
+        self._max_concurrent_per_player = max_concurrent_per_player
+
+    # Bağlı repository nesnesini döndürür.
+    @property
+    def repository(self) -> SessionRepository:
+        return self._repository
+
+    # Oyuncu başına izin verilen eş zamanlı aktif oturum limitini döndürür.
+    @property
+    def max_concurrent_per_player(self) -> int:
+        return self._max_concurrent_per_player
+
+    # Yeni bir oturumu katalog, abonelik ve eş zamanlılık kurallarıyla başlatır.
+    def start_session(
+        self,
+        session: GameSessionBase,
+        catalog_service: Any | None = None,
+        subscription_service: Any | None = None,
+    ) -> GameSessionBase:
+        if not isinstance(session, GameSessionBase):
+            raise SessionValidationError("session", "GameSessionBase alt sınıfı olmalıdır.")
+
+        if catalog_service is not None:
+            if not catalog_service.is_game_playable(session.game_id):
+                raise GameNotPlayableError(session.game_id)
+
+        if subscription_service is not None:
+            if not subscription_service.has_active_subscription(session.player_id, min_minutes=1):
+                raise InsufficientSubscriptionError(session.player_id)
+
+        active_for_player = self._repository.get_active_sessions_by_player(session.player_id)
+        if len(active_for_player) >= self._max_concurrent_per_player:
+            raise ConcurrentSessionError(session.player_id, len(active_for_player))
+
+        session.status = SessionStatus.RUNNING
+        try:
+            self._repository.get_by_id(session.session_id)
+            self._repository.update(session)
+        except Exception:
+            self._repository.add(session)
+
+        if catalog_service is not None and hasattr(catalog_service, "increment_play_count"):
+            catalog_service.increment_play_count(session.game_id)
+
+        return session
+
+    # Çalışmakta olan bir oturumu duraklatır.
+    def pause_session(self, session_id: str) -> GameSessionBase:
+        session = self._repository.get_by_id(session_id)
+        session.status = SessionStatus.PAUSED
+        return self._repository.update(session)
+
+    # Duraklatılmış bir oturumu kaldığı yerden devam ettirir.
+    def resume_session(self, session_id: str) -> GameSessionBase:
+        session = self._repository.get_by_id(session_id)
+        session.status = SessionStatus.RUNNING
+        return self._repository.update(session)
+
+    # Oturumu sonlandırır, süreyi abonelikten düşer ve başarım ilerlemesini tetikler.
+    def finish_session(
+        self,
+        session_id: str,
+        played_minutes: int,
+        subscription_service: Any | None = None,
+        achievement_service: Any | None = None,
+    ) -> dict[str, Any]:
+        validated_minutes = GameSessionBase.validate_duration(played_minutes)
+        session = self._repository.get_by_id(session_id)
+        if session.status == SessionStatus.FINISHED:
+            raise InvalidSessionStateError(session.status.value, SessionStatus.FINISHED.value)
+
+        if validated_minutes > 0:
+            session.add_duration(validated_minutes)
+        session.status = SessionStatus.FINISHED
+        self._repository.update(session)
+
+        remaining_minutes: int | None = None
+        if subscription_service is not None and validated_minutes > 0:
+            remaining_minutes = subscription_service.deduct_remaining_minutes(
+                session.player_id, validated_minutes
+            )
+
+        unlocked_achievements: list[Any] = []
+        if achievement_service is not None:
+            unlocked_achievements = achievement_service.update_progress_from_session(
+                session.player_id, session.game_id, session.duration_minutes
+            )
+
+        return {
+            "session_id": session.session_id,
+            "player_id": session.player_id,
+            "game_id": session.game_id,
+            "status": session.status.value,
+            "duration_minutes": session.duration_minutes,
+            "formatted_duration": GameSessionBase.format_duration(session.duration_minutes),
+            "server_cost": session.calculate_server_cost(),
+            "remaining_minutes": remaining_minutes,
+            "unlocked_achievements": unlocked_achievements,
+        }
+
+    # Henüz başlamamış (queued) bir oturumu iptal ederek sonlandırır.
+    def cancel_queued_session(self, session_id: str) -> GameSessionBase:
+        session = self._repository.get_by_id(session_id)
+        if session.status != SessionStatus.QUEUED:
+            raise InvalidSessionStateError(session.status.value, "cancel_queued")
+        session.status = SessionStatus.FINISHED
+        return self._repository.update(session)
+
+    # Aktif bir oturumun oynanan süresine ek dakika ilave eder.
+    def extend_session_duration(self, session_id: str, extra_minutes: int) -> int:
+        session = self._repository.get_by_id(session_id)
+        if not session.is_active():
+            raise InvalidSessionStateError(session.status.value, "extend_duration")
+        total = session.add_duration(extra_minutes)
+        self._repository.update(session)
+        return total
+
+    # Tek bir oturumun kalite profiline göre sunucu maliyetini hesaplar.
+    def calculate_session_cost(self, session_id: str) -> float:
+        session = self._repository.get_by_id(session_id)
+        return session.calculate_server_cost()
+
+    # ÇOK BİÇİMLİLİK #1: Farklı oturum alt sınıflarının toplam sunucu maliyetini hesaplar.
+    def calculate_total_server_cost(
+        self, sessions: list[GameSessionBase] | None = None
+    ) -> float:
+        target_sessions = sessions if sessions is not None else self._repository.list_all()
+        total = sum(item.calculate_server_cost() for item in target_sessions)
+        return round(total, 2)
+
+    # ÇOK BİÇİMLİLİK #2: Verilen herhangi bir oturumun bant genişliği ve yayın özetini döndürür.
+    def estimate_bandwidth(self, session: GameSessionBase) -> dict[str, Any]:
+        if not isinstance(session, GameSessionBase):
+            raise SessionValidationError("session", "GameSessionBase alt sınıfı olmalıdır.")
+        config = session.get_stream_config()
+        return {
+            "session_id": session.session_id,
+            "session_type": session.__class__.__name__,
+            "profile": config["profile"],
+            "estimated_mbps": session.estimate_bandwidth_mbps(),
+            "stream_config": config,
+        }
+
+    # ÇOK BİÇİMLİLİK #3: Depodaki tüm oturumları kalite profiline göre gruplayıp raporlar.
+    def generate_quality_report(self) -> dict[str, dict[str, Any]]:
+        report: dict[str, dict[str, Any]] = {}
+        for session in self._repository.list_all():
+            profile = session.get_stream_config()["profile"]
+            if profile not in report:
+                report[profile] = {
+                    "session_count": 0,
+                    "total_minutes": 0,
+                    "total_cost": 0.0,
+                    "avg_bandwidth_mbps": 0.0,
+                    "_bandwidth_sum": 0.0,
+                }
+            entry = report[profile]
+            entry["session_count"] += 1
+            entry["total_minutes"] += session.duration_minutes
+            entry["total_cost"] = round(entry["total_cost"] + session.calculate_server_cost(), 2)
+            entry["_bandwidth_sum"] += session.estimate_bandwidth_mbps()
+
+        for entry in report.values():
+            count = entry["session_count"]
+            entry["avg_bandwidth_mbps"] = round(entry["_bandwidth_sum"] / count, 2)
+            del entry["_bandwidth_sum"]
+        return report
+
+    # Belirli bir oyuncunun tüm oturum geçmişini listeler.
+    def get_player_session_history(self, player_id: str) -> list[dict[str, Any]]:
+        sessions = self._repository.filter_by_player(player_id)
+        return [
+            {
+                "session_id": s.session_id,
+                "game_id": s.game_id,
+                "session_type": s.__class__.__name__,
+                "status": s.status.value,
+                "duration_minutes": s.duration_minutes,
+                "server_cost": s.calculate_server_cost(),
+            }
+            for s in sessions
+        ]
+
+    # Belirli bir oyuncunun toplam oyun süresini dakika ve metin olarak döndürür.
+    def get_player_total_playtime(self, player_id: str) -> dict[str, Any]:
+        sessions = self._repository.filter_by_player(player_id)
+        total_minutes = sum(s.duration_minutes for s in sessions)
+        return {
+            "player_id": player_id,
+            "session_count": len(sessions),
+            "total_minutes": total_minutes,
+            "formatted": GameSessionBase.format_duration(total_minutes),
+        }
+
+    # Platform genelindeki eş zamanlı aktif oturum sayısını döndürür.
+    def get_concurrent_session_count(self) -> int:
+        return self._repository.count_active_sessions()
+
+    # Şu anda aktif olan (running veya paused) tüm oturumları döndürür.
+    def get_active_sessions(self) -> list[GameSessionBase]:
+        return [s for s in self._repository.list_all() if s.is_active()]
+
+    # Sunucu maliyeti en yüksek oturumları büyükten küçüğe sıralayarak döndürür.
+    def get_most_expensive_sessions(self, limit: int = 5) -> list[GameSessionBase]:
+        if isinstance(limit, bool) or limit < 1:
+            raise SessionValidationError("limit", "En az 1 olmalıdır.")
+        all_sessions = self._repository.list_all()
+        ordered = sorted(all_sessions, key=lambda s: s.calculate_server_cost(), reverse=True)
+        return ordered[:limit]
+
+    # Yalnızca tamamlanmış (finished) bir oturumu depodan kalıcı olarak siler.
+    def remove_finished_session(self, session_id: str) -> GameSessionBase:
+        session = self._repository.get_by_id(session_id)
+        if session.status != SessionStatus.FINISHED:
+            raise InvalidSessionStateError(session.status.value, "delete_active_session")
+        return self._repository.delete(session_id)
+
+    # Depodaki oturumları JSON dosyasına dışa aktarır.
+    def export_sessions(self, file_path: str) -> int:
+        return self._repository.save_to_json(file_path)
+
+    # JSON dosyasındaki oturumları depoya içe aktarır.
+    def import_sessions(self, file_path: str) -> int:
+        return self._repository.load_from_json(file_path)
