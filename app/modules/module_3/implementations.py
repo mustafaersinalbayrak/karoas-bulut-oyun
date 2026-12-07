@@ -1,8 +1,16 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
+
 from app.modules.module_3.base import SubscriptionBase, SubscriptionStatus
 from app.modules.module_3.exceptions import (
     InvalidSubscriptionDataError,
     InvalidSubscriptionStateError,
 )
+
+if TYPE_CHECKING:
+    from app.modules.module_3.repository import SubscriptionRepository
 
 
 # Standart çözünürlük ve reklam destekli seçenek sunan temel abonelik sınıfı
@@ -454,4 +462,408 @@ class FamilySubscription(SubscriptionBase):
             member_ids=data.get("member_ids", []),
             max_resolution=data.get("max_resolution", "1440p"),
             max_fps=data.get("max_fps", 120),
+        )
+
+
+# Abonelik yaşam döngüsü, paket geçişleri, promosyon ve faturalama iş kurallarını yöneten servis sınıfı
+class SubscriptionService:
+    # Depo örneği ve varsayılan kampanya kodlarıyla abonelik servisini başlatır
+    def __init__(self, repository: SubscriptionRepository | None = None) -> None:
+        if repository is None:
+            from app.modules.module_3.repository import SubscriptionRepository as RepoClass
+
+            repository = RepoClass()
+        self._repository = repository
+        self._promo_codes: dict[str, dict] = {
+            "KAROAS10": {"discount_rate": 0.10, "bonus_minutes": 120},
+            "OGRENCI20": {"discount_rate": 0.20, "bonus_minutes": 60},
+            "HOSGELDIN15": {"discount_rate": 0.15, "bonus_minutes": 180},
+        }
+        self._redeemed_promos: set[tuple[str, str]] = set()
+        self._audit_logs: list[dict] = []
+
+    # Servisin bağlı olduğu abonelik deposunu döndürür
+    @property
+    def repository(self) -> SubscriptionRepository:
+        return self._repository
+
+    # Yeni bir temel abonelik oluşturur ve depoya kaydeder
+    def create_basic_subscription(
+        self,
+        subscription_id: str,
+        player_id: str,
+        student_discount_rate: float = 0.0,
+        ad_supported: bool = True,
+        start_as_active: bool = False,
+    ) -> BasicSubscription:
+        self._validate_new_subscription_id(subscription_id)
+        status = SubscriptionStatus.ACTIVE if start_as_active else SubscriptionStatus.TRIAL
+        sub = BasicSubscription(
+            subscription_id=subscription_id,
+            player_id=player_id,
+            status=status,
+            ad_supported=ad_supported,
+            student_discount_rate=student_discount_rate,
+        )
+        self._repository.add(sub)
+        self._record_event("create_basic", sub.subscription_id, sub.player_id, sub.calculate_effective_fee())
+        return sub
+
+    # Yeni bir premium abonelik oluşturur ve depoya kaydeder
+    def create_premium_subscription(
+        self,
+        subscription_id: str,
+        player_id: str,
+        max_resolution: str = "4K",
+        max_fps: int = 120,
+        priority_level: int = 1,
+        loyalty_months: int = 0,
+    ) -> PremiumSubscription:
+        self._validate_new_subscription_id(subscription_id)
+        sub = PremiumSubscription(
+            subscription_id=subscription_id,
+            player_id=player_id,
+            max_resolution=max_resolution,
+            max_fps=max_fps,
+            priority_level=priority_level,
+            loyalty_months=loyalty_months,
+        )
+        self._repository.add(sub)
+        self._record_event("create_premium", sub.subscription_id, sub.player_id, sub.calculate_effective_fee())
+        return sub
+
+    # Yeni bir aile aboneliği oluşturur ve depoya kaydeder
+    def create_family_subscription(
+        self,
+        subscription_id: str,
+        player_id: str,
+        max_members: int = 4,
+        per_member_minute_limit: int = 900,
+        member_ids: list[str] | None = None,
+    ) -> FamilySubscription:
+        self._validate_new_subscription_id(subscription_id)
+        sub = FamilySubscription(
+            subscription_id=subscription_id,
+            player_id=player_id,
+            max_members=max_members,
+            per_member_minute_limit=per_member_minute_limit,
+            member_ids=member_ids,
+        )
+        self._repository.add(sub)
+        self._record_event("create_family", sub.subscription_id, sub.player_id, sub.calculate_effective_fee())
+        return sub
+
+    # Deneme veya askıdaki bir aboneliği aktif duruma geçirir
+    def activate_subscription(self, subscription_id: str) -> SubscriptionBase:
+        sub = self._repository.get_by_id(subscription_id)
+        sub.transition_status(SubscriptionStatus.ACTIVE)
+        self._repository.update(sub)
+        self._record_event("activate", sub.subscription_id, sub.player_id, sub.calculate_effective_fee())
+        return sub
+
+    # Aktif bir aboneliği geçici olarak askıya alır
+    def suspend_subscription(self, subscription_id: str, reason: str = "ödeme beklemede") -> SubscriptionBase:
+        sub = self._repository.get_by_id(subscription_id)
+        sub.transition_status(SubscriptionStatus.SUSPENDED)
+        self._repository.update(sub)
+        self._record_event("suspend", sub.subscription_id, sub.player_id, 0.0, note=reason)
+        return sub
+
+    # Aboneliği kalıcı olarak iptal eder
+    def cancel_subscription(self, subscription_id: str, reason: str = "kullanıcı talebi") -> SubscriptionBase:
+        sub = self._repository.get_by_id(subscription_id)
+        sub.transition_status(SubscriptionStatus.CANCELLED)
+        self._repository.update(sub)
+        self._record_event("cancel", sub.subscription_id, sub.player_id, 0.0, note=reason)
+        return sub
+
+    # Oyuncunun talep edilen süre için bulut oyun oturumu başlatıp başlatamayacağını doğrular
+    def authorize_player_session(self, player_id: str, requested_minutes: int) -> dict:
+        if requested_minutes <= 0:
+            raise InvalidSubscriptionDataError("requested_minutes", "pozitif olmalıdır")
+        sub = self._repository.get_active_subscription_for_player(player_id)
+        if sub is None:
+            return {
+                "authorized": False,
+                "player_id": player_id,
+                "reason": "oyuncu için aktif veya deneme aboneliği bulunamadı",
+            }
+
+        if isinstance(sub, BasicSubscription) and not sub.can_start_session(requested_minutes):
+            return {
+                "authorized": False,
+                "player_id": player_id,
+                "subscription_id": sub.subscription_id,
+                "reason": "temel paket oturum veya bakiye sınırı aşıldı",
+            }
+
+        if isinstance(sub, FamilySubscription):
+            used = sub.member_usage.get(player_id, 0)
+            if used + requested_minutes > sub.per_member_minute_limit:
+                return {
+                    "authorized": False,
+                    "player_id": player_id,
+                    "subscription_id": sub.subscription_id,
+                    "reason": "aile üyesi aylık kişisel dakika kotasını aşıyor",
+                }
+
+        if sub.remaining_minutes < requested_minutes:
+            return {
+                "authorized": False,
+                "player_id": player_id,
+                "subscription_id": sub.subscription_id,
+                "reason": "yetersiz kalan oyun dakikası",
+            }
+
+        return {
+            "authorized": True,
+            "player_id": player_id,
+            "subscription_id": sub.subscription_id,
+            "remaining_minutes": sub.remaining_minutes,
+            "limits": sub.get_plan_limits(),
+        }
+
+    # Tamamlanan oyun oturumunun süresini ilgili abonelik bakiyesinden düşer
+    def record_session_usage(self, subscription_id: str, player_id: str, used_minutes: int) -> dict:
+        sub = self._repository.get_by_id(subscription_id)
+        if isinstance(sub, FamilySubscription):
+            remaining = sub.consume_member_minutes(player_id, used_minutes)
+        else:
+            if sub.player_id != player_id:
+                raise InvalidSubscriptionDataError("player_id", "bu abonelik belirtilen oyuncuya ait değil")
+            remaining = sub.consume_minutes(used_minutes)
+
+        self._repository.update(sub)
+        self._record_event("consume_minutes", sub.subscription_id, player_id, 0.0, note=f"{used_minutes} dk")
+        return {
+            "subscription_id": sub.subscription_id,
+            "player_id": player_id,
+            "used_minutes": used_minutes,
+            "remaining_minutes": remaining,
+            "low_balance_warning": remaining <= 120,
+        }
+
+    # Aboneliğe ek dakika paketi yükler ve tutarı fatura kaydına işler
+    def top_up_minutes(self, subscription_id: str, extra_minutes: int, unit_price_per_hour: float = 18.0) -> dict:
+        if extra_minutes < 30 or extra_minutes % 30 != 0:
+            raise InvalidSubscriptionDataError("extra_minutes", "30 dakika ve katları olmalıdır")
+        if unit_price_per_hour < 0:
+            raise InvalidSubscriptionDataError("unit_price_per_hour", "negatif olamaz")
+
+        sub = self._repository.get_by_id(subscription_id)
+        updated_minutes = sub.add_minutes(extra_minutes)
+        charge = round((extra_minutes / 60.0) * unit_price_per_hour, 2)
+        self._repository.update(sub)
+        self._record_event("top_up_minutes", sub.subscription_id, sub.player_id, charge, note=f"+{extra_minutes} dk")
+        return {
+            "subscription_id": sub.subscription_id,
+            "added_minutes": extra_minutes,
+            "remaining_minutes": updated_minutes,
+            "charged_amount": charge,
+        }
+
+    # Mevcut bir aboneliği kıstelyevm bakiye mahsubuyla Premium pakete yükseltir
+    def upgrade_to_premium(
+        self,
+        subscription_id: str,
+        max_resolution: str = "4K",
+        max_fps: int = 120,
+        priority_level: int = 1,
+    ) -> dict:
+        current = self._repository.get_by_id(subscription_id)
+        if current.status == SubscriptionStatus.CANCELLED:
+            raise InvalidSubscriptionStateError(current.status.value, "premium yükseltme")
+        if isinstance(current, PremiumSubscription):
+            raise InvalidSubscriptionDataError("plan_type", "abonelik zaten premium paketinde")
+
+        prorated_credit = round(min(current.remaining_minutes * 0.08, current.calculate_effective_fee()), 2)
+        carried_minutes = current.remaining_minutes + 2400
+        upgraded = PremiumSubscription(
+            subscription_id=current.subscription_id,
+            player_id=current.player_id,
+            remaining_minutes=carried_minutes,
+            status=SubscriptionStatus.ACTIVE,
+            max_resolution=max_resolution,
+            max_fps=max_fps,
+            priority_level=priority_level,
+        )
+        net_upgrade_charge = round(max(upgraded.calculate_effective_fee() - prorated_credit, 0.0), 2)
+        self._repository.update(upgraded)
+        self._record_event("upgrade_to_premium", upgraded.subscription_id, upgraded.player_id, net_upgrade_charge)
+        return {
+            "subscription_id": upgraded.subscription_id,
+            "new_plan": "premium",
+            "prorated_credit": prorated_credit,
+            "net_upgrade_charge": net_upgrade_charge,
+            "remaining_minutes": upgraded.remaining_minutes,
+        }
+
+    # Mevcut bir aboneliği ortak havuzlu Aile paketine dönüştürür
+    def upgrade_to_family(
+        self,
+        subscription_id: str,
+        max_members: int = 4,
+        member_ids: list[str] | None = None,
+    ) -> dict:
+        current = self._repository.get_by_id(subscription_id)
+        if current.status == SubscriptionStatus.CANCELLED:
+            raise InvalidSubscriptionStateError(current.status.value, "aile paketi yükseltme")
+        if isinstance(current, FamilySubscription):
+            raise InvalidSubscriptionDataError("plan_type", "abonelik zaten aile paketinde")
+
+        prorated_credit = round(min(current.remaining_minutes * 0.08, current.calculate_effective_fee()), 2)
+        carried_minutes = current.remaining_minutes + 3600
+        upgraded = FamilySubscription(
+            subscription_id=current.subscription_id,
+            player_id=current.player_id,
+            remaining_minutes=carried_minutes,
+            status=SubscriptionStatus.ACTIVE,
+            max_members=max_members,
+            member_ids=member_ids,
+        )
+        net_upgrade_charge = round(max(upgraded.calculate_effective_fee() - prorated_credit, 0.0), 2)
+        self._repository.update(upgraded)
+        self._record_event("upgrade_to_family", upgraded.subscription_id, upgraded.player_id, net_upgrade_charge)
+        return {
+            "subscription_id": upgraded.subscription_id,
+            "new_plan": "family",
+            "prorated_credit": prorated_credit,
+            "net_upgrade_charge": net_upgrade_charge,
+            "remaining_minutes": upgraded.remaining_minutes,
+        }
+
+    # Sisteme yeni bir promosyon kodu tanımlar
+    def register_promo_code(self, code: str, discount_rate: float, bonus_minutes: int = 0) -> dict:
+        if not code or not code.strip():
+            raise InvalidSubscriptionDataError("code", "promosyon kodu boş olamaz")
+        if discount_rate < 0.0 or discount_rate > 0.50:
+            raise InvalidSubscriptionDataError("discount_rate", "0.0 ile 0.50 arasında olmalıdır")
+        if bonus_minutes < 0:
+            raise InvalidSubscriptionDataError("bonus_minutes", "negatif olamaz")
+
+        normalized = code.strip().upper()
+        self._promo_codes[normalized] = {
+            "discount_rate": float(discount_rate),
+            "bonus_minutes": int(bonus_minutes),
+        }
+        return {"code": normalized, **self._promo_codes[normalized]}
+
+    # Geçerli bir promosyon kodunu aboneliğe uygular ve tekrar kullanımını engeller
+    def apply_promo_code(self, subscription_id: str, code: str) -> dict:
+        normalized = code.strip().upper() if isinstance(code, str) else ""
+        if normalized not in self._promo_codes:
+            raise InvalidSubscriptionDataError("code", f"geçersiz promosyon kodu: {code}")
+
+        sub = self._repository.get_by_id(subscription_id)
+        if sub.status == SubscriptionStatus.CANCELLED:
+            raise InvalidSubscriptionStateError(sub.status.value, "promosyon uygulama")
+
+        redemption_key = (sub.subscription_id, normalized)
+        if redemption_key in self._redeemed_promos:
+            raise InvalidSubscriptionDataError("code", "bu promosyon kodu bu abonelikte zaten kullanıldı")
+
+        promo = self._promo_codes[normalized]
+        sub.monthly_fee = round(sub.monthly_fee * (1.0 - promo["discount_rate"]), 2)
+        if promo["bonus_minutes"] > 0:
+            sub.add_minutes(promo["bonus_minutes"])
+
+        self._redeemed_promos.add(redemption_key)
+        self._repository.update(sub)
+        self._record_event("apply_promo", sub.subscription_id, sub.player_id, 0.0, note=normalized)
+        return {
+            "subscription_id": sub.subscription_id,
+            "applied_code": normalized,
+            "new_effective_fee": sub.calculate_effective_fee(),
+            "remaining_minutes": sub.remaining_minutes,
+        }
+
+    # Tek bir aboneliğin aylık fatura dönemini yeniler ve paket kotalarını tanımlar
+    def renew_subscription_cycle(self, subscription_id: str) -> dict:
+        sub = self._repository.get_by_id(subscription_id)
+        if sub.status == SubscriptionStatus.TRIAL:
+            sub.transition_status(SubscriptionStatus.ACTIVE)
+        elif sub.status != SubscriptionStatus.ACTIVE:
+            raise InvalidSubscriptionStateError(sub.status.value, "dönem yenileme")
+
+        rollover_minutes = 0
+        if isinstance(sub, PremiumSubscription):
+            rollover_minutes = sub.calculate_rollover_minutes()
+            sub.loyalty_months += 1
+            sub.remaining_minutes = 2400 + rollover_minutes
+        elif isinstance(sub, FamilySubscription):
+            sub.add_minutes(3600)
+            sub.reset_member_usage()
+        else:
+            sub.add_minutes(600)
+
+        billed_amount = sub.calculate_effective_fee()
+        self._repository.update(sub)
+        self._record_event("renew_cycle", sub.subscription_id, sub.player_id, billed_amount)
+        return {
+            "subscription_id": sub.subscription_id,
+            "status": sub.status.value,
+            "billed_amount": billed_amount,
+            "rollover_minutes": rollover_minutes,
+            "remaining_minutes": sub.remaining_minutes,
+        }
+
+    # Depodaki tüm aktif ve deneme abonelikleri için toplu dönem yenileme çalıştırır
+    def run_bulk_billing_cycle(self) -> dict:
+        renewed_ids: list[str] = []
+        total_collected = 0.0
+        for sub in self._repository.get_all():
+            if sub.status in {SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL}:
+                result = self.renew_subscription_cycle(sub.subscription_id)
+                renewed_ids.append(sub.subscription_id)
+                total_collected += result["billed_amount"]
+
+        return {
+            "renewed_count": len(renewed_ids),
+            "renewed_subscription_ids": renewed_ids,
+            "total_collected_revenue": round(total_collected, 2),
+        }
+
+    # Sistemde gerçekleşen tüm abonelik işlem kayıtlarının kopyasını döndürür
+    def get_audit_logs(self) -> list[dict]:
+        return [dict(entry) for entry in self._audit_logs]
+
+    # Depo istatistikleri ile işlem günlüklerini birleştirerek yönetici raporu üretir
+    def generate_executive_report(self) -> dict:
+        repo_stats = self._repository.get_statistics()
+        low_balance_subs = self._repository.filter_low_balance(threshold_minutes=120)
+        status_groups = self._repository.group_by_status()
+        total_billed_events = round(sum(entry["amount"] for entry in self._audit_logs), 2)
+
+        return {
+            "summary": repo_stats,
+            "status_distribution": {status: len(items) for status, items in status_groups.items()},
+            "low_balance_alert_count": len(low_balance_subs),
+            "redeemed_promo_count": len(self._redeemed_promos),
+            "audit_event_count": len(self._audit_logs),
+            "recorded_transaction_volume": total_billed_events,
+        }
+
+    # Yeni abonelik kimliğinin biçim kurallarına uygunluğunu denetler
+    def _validate_new_subscription_id(self, subscription_id: str) -> None:
+        if not SubscriptionBase.is_valid_subscription_id(subscription_id):
+            raise InvalidSubscriptionDataError("subscription_id", "en az 4 karakter olmalıdır")
+
+    # Yapılan işlemi zaman damgasıyla denetim günlüğüne ekler
+    def _record_event(
+        self,
+        action: str,
+        subscription_id: str,
+        player_id: str,
+        amount: float,
+        note: str = "",
+    ) -> None:
+        self._audit_logs.append(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "action": action,
+                "subscription_id": subscription_id,
+                "player_id": player_id,
+                "amount": round(float(amount), 2),
+                "note": note,
+            }
         )
