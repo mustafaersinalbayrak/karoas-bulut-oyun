@@ -92,6 +92,10 @@ class AchievementBase(ABC):
     def check_unlock_condition(self, context: dict) -> bool:
         raise NotImplementedError
 
+    @staticmethod
+    def format_leaderboard_row(rank: int, player_id: str, total_points: int) -> str:
+        return f"{rank}. {player_id} | {total_points} puan"
+
     @abstractmethod
     def calculate_awarded_points(self) -> int:
         raise NotImplementedError

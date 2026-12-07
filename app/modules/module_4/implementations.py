@@ -171,7 +171,11 @@ class AchievementService:
         basarim.validate_status_transition(AchievementStatus.UNLOCKED)
         if not isinstance(context, dict):
             raise InvalidAchievementRuleError("Başarım bilgileri sözlük olarak verilmeli.")
-        if not basarim.check_unlock_condition(context):
+        baglam = context
+        if isinstance(basarim, SocialAchievement) and "friend_count" not in context:
+            arkadas_sayisi = len(self.list_friends(basarim.player_id))
+            baglam = {**context, "friend_count": arkadas_sayisi}
+        if not basarim.check_unlock_condition(baglam):
             raise AchievementConditionNotMetError(f"{achievement_id} için açılma koşulu sağlanmadı.")
         basarim.status = AchievementStatus.UNLOCKED
         return basarim
@@ -187,3 +191,30 @@ class AchievementService:
             for basarim in self._depo.filter_by_player(player_id)
             if basarim.status is AchievementStatus.UNLOCKED
         )
+
+    def add_friend(self, player_id: str, friend_id: str) -> None:
+        self._depo.add_friend(player_id, friend_id)
+
+    def remove_friend(self, player_id: str, friend_id: str) -> None:
+        self._depo.remove_friend(player_id, friend_id)
+
+    def list_friends(self, player_id: str) -> list[str]:
+        return self._depo.list_friends(player_id)
+
+    # Her kayıt oyuncu kimliği ve toplam puandan oluşur.
+    def get_leaderboard(self) -> list[tuple[str, int]]:
+        oyuncu_puanlari: dict[str, int] = {}
+        for basarim in self._depo.list_all():
+            if basarim.status is AchievementStatus.UNLOCKED:
+                oyuncu = basarim.player_id
+                puan = basarim.calculate_awarded_points()
+                oyuncu_puanlari[oyuncu] = oyuncu_puanlari.get(oyuncu, 0) + puan
+
+        tablo = [(oyuncu, puan) for oyuncu, puan in oyuncu_puanlari.items() if puan > 0]
+        tablo.sort(key=lambda satir: (-satir[1], satir[0]))
+        return tablo
+
+    def get_top_players(self, limit: int = 3) -> list[tuple[str, int]]:
+        if not _tam_sayi_en_az(limit, 0):
+            raise InvalidAchievementRuleError("Oyuncu sınırı sıfır veya pozitif tam sayı olmalı.")
+        return self.get_leaderboard()[:limit]

@@ -36,3 +36,19 @@ class InvalidAchievementRecordError(AchievementError, TypeError):
 
 class AchievementConditionNotMetError(AchievementError, ValueError):
     pass
+
+
+class FriendshipError(AchievementError):
+    pass
+
+
+class SelfFriendshipError(FriendshipError, ValueError):
+    pass
+
+
+class DuplicateFriendshipError(FriendshipError, ValueError):
+    pass
+
+
+class FriendshipNotFoundError(FriendshipError, LookupError):
+    pass

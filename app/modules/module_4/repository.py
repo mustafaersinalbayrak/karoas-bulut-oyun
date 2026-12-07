@@ -2,13 +2,17 @@ from .base import AchievementBase
 from .exceptions import (
     AchievementNotFoundError,
     DuplicateAchievementError,
+    DuplicateFriendshipError,
+    FriendshipNotFoundError,
     InvalidAchievementRecordError,
+    SelfFriendshipError,
 )
 
 
 class AchievementRepository:
     def __init__(self) -> None:
         self._basarimlar: dict[str, AchievementBase] = {}
+        self._arkadaslar: dict[str, set[str]] = {}
 
     def add(self, achievement: AchievementBase) -> None:
         self._basarimi_dogrula(achievement)
@@ -47,6 +51,36 @@ class AchievementRepository:
     def filter_by_game(self, game_id: str) -> list[AchievementBase]:
         kimlik = AchievementBase.validate_id(game_id, "Oyun")
         return [basarim for basarim in self._basarimlar.values() if basarim.game_id == kimlik]
+
+    def add_friend(self, player_id: str, friend_id: str) -> None:
+        self._arkadaslik_kimliklerini_dogrula(player_id, friend_id)
+        if friend_id in self._arkadaslar.get(player_id, ()):
+            raise DuplicateFriendshipError("Bu iki oyuncu zaten arkadaş.")
+
+        self._arkadaslar.setdefault(player_id, set()).add(friend_id)
+        self._arkadaslar.setdefault(friend_id, set()).add(player_id)
+
+    def remove_friend(self, player_id: str, friend_id: str) -> None:
+        self._arkadaslik_kimliklerini_dogrula(player_id, friend_id)
+        if friend_id not in self._arkadaslar.get(player_id, ()):
+            raise FriendshipNotFoundError("Bu iki oyuncu arasında arkadaşlık bulunamadı.")
+
+        for oyuncu, arkadas in ((player_id, friend_id), (friend_id, player_id)):
+            arkadas_listesi = self._arkadaslar[oyuncu]
+            arkadas_listesi.remove(arkadas)
+            if not arkadas_listesi:
+                del self._arkadaslar[oyuncu]
+
+    def list_friends(self, player_id: str) -> list[str]:
+        kimlik = AchievementBase.validate_id(player_id, "Oyuncu")
+        return sorted(self._arkadaslar.get(kimlik, ()))
+
+    @staticmethod
+    def _arkadaslik_kimliklerini_dogrula(oyuncu: str, arkadas: str) -> None:
+        AchievementBase.validate_id(oyuncu, "Oyuncu")
+        AchievementBase.validate_id(arkadas, "Arkadaş")
+        if oyuncu == arkadas:
+            raise SelfFriendshipError("Bir oyuncu kendisini arkadaş olarak ekleyemez.")
 
     @staticmethod
     def _basarimi_dogrula(basarim: AchievementBase) -> None:
