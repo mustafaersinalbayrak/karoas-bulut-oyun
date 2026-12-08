@@ -96,6 +96,9 @@ class AchievementBase(ABC):
     def format_leaderboard_row(rank: int, player_id: str, total_points: int) -> str:
         return f"{rank}. {player_id} | {total_points} puan"
 
+    def update_progress_from_context(self, context: dict) -> None:
+        pass
+
     @abstractmethod
     def calculate_awarded_points(self) -> int:
         raise NotImplementedError

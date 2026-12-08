@@ -47,12 +47,20 @@ class StoryAchievement(AchievementBase):
     def _yuzde_gecerli_mi(yuzde: object) -> bool:
         return isinstance(yuzde, (int, float)) and not isinstance(yuzde, bool) and 0 <= yuzde <= 100
 
-    def check_unlock_condition(self, context: dict) -> bool:
+    def _eslesen_bolum_yuzdesi(self, context: dict) -> int | float | None:
         bolum_adi = context.get("chapter_name")
         if not isinstance(bolum_adi, str) or bolum_adi.strip() != self.chapter_name:
-            return False
+            return None
         yuzde = context.get("completion_percent", self.completion_percent)
-        return self._yuzde_gecerli_mi(yuzde) and yuzde == 100
+        return yuzde if self._yuzde_gecerli_mi(yuzde) else None
+
+    def check_unlock_condition(self, context: dict) -> bool:
+        return self._eslesen_bolum_yuzdesi(context) == 100
+
+    def update_progress_from_context(self, context: dict) -> None:
+        yuzde = self._eslesen_bolum_yuzdesi(context)
+        if yuzde is not None and yuzde > self.completion_percent:
+            self.completion_percent = yuzde
 
     def calculate_awarded_points(self) -> int:
         return self.points if self.status is AchievementStatus.UNLOCKED else 0
@@ -156,6 +164,8 @@ class SocialAchievement(AchievementBase):
 class AchievementService:
     def __init__(self, repository: AchievementRepository | None = None) -> None:
         self._depo = AchievementRepository() if repository is None else repository
+        self._oynanan_dakikalar: dict[tuple[str, str], int] = {}
+        self._islenen_oturumlar: set[tuple[str, str, str]] = set()
 
     def add_achievement(self, achievement: AchievementBase) -> AchievementBase:
         self._depo.add(achievement)
@@ -218,3 +228,59 @@ class AchievementService:
         if not _tam_sayi_en_az(limit, 0):
             raise InvalidAchievementRuleError("Oyuncu sınırı sıfır veya pozitif tam sayı olmalı.")
         return self.get_leaderboard()[:limit]
+
+    def get_played_minutes(self, player_id: str, game_id: str) -> int:
+        oyuncu = AchievementBase.validate_id(player_id, "Oyuncu")
+        oyun = AchievementBase.validate_id(game_id, "Oyun")
+        return self._oynanan_dakikalar.get((oyuncu, oyun), 0)
+
+    # Bağlam, varsa oturumun bölüm, skor ve ortak oyun verilerini taşır.
+    def update_progress_from_session(
+        self,
+        player_id: str,
+        game_id: str,
+        duration_minutes: int,
+        *,
+        context: dict | None = None,
+        session_id: str | None = None,
+    ) -> list[AchievementBase]:
+        onceki_sure = self.get_played_minutes(player_id, game_id)
+        if not _tam_sayi_en_az(duration_minutes, 0):
+            raise InvalidAchievementRuleError("Oturum süresi sıfır veya pozitif tam sayı olmalı.")
+        if context is not None and not isinstance(context, dict):
+            raise InvalidAchievementRuleError("Başarım bilgileri sözlük olarak verilmeli.")
+
+        oturum_anahtari = None
+        if session_id is not None:
+            oturum = AchievementBase.validate_id(session_id, "Oturum")
+            oturum_anahtari = (player_id, game_id, oturum)
+            if oturum_anahtari in self._islenen_oturumlar:
+                return []
+
+        toplam_sure = onceki_sure + duration_minutes
+        baglam = {
+            **(context or {}),
+            "player_id": player_id,
+            "game_id": game_id,
+            "duration_minutes": duration_minutes,
+            "total_minutes": toplam_sure,
+            "friend_count": len(self.list_friends(player_id)),
+        }
+        ilerleyen_basarimlar = [
+            basarim
+            for basarim in self._depo.filter_by_player(player_id)
+            if basarim.game_id == game_id and basarim.status is AchievementStatus.IN_PROGRESS
+        ]
+        acilacak_basarimlar = [
+            basarim for basarim in ilerleyen_basarimlar if basarim.check_unlock_condition(baglam)
+        ]
+
+        for basarim in ilerleyen_basarimlar:
+            basarim.update_progress_from_context(baglam)
+        for basarim in acilacak_basarimlar:
+            basarim.status = AchievementStatus.UNLOCKED
+
+        self._oynanan_dakikalar[(player_id, game_id)] = toplam_sure
+        if oturum_anahtari is not None:
+            self._islenen_oturumlar.add(oturum_anahtari)
+        return acilacak_basarimlar
