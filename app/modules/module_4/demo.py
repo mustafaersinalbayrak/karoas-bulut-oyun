@@ -23,7 +23,13 @@ def main() -> None:
     oyun = "bulut-macerasi"
     bolum = "İlk Bölüm"
 
-    hikaye = StoryAchievement("ilk-bolum", oyuncu, oyun, 20, bolum)
+    hikaye = StoryAchievement.from_dict({
+        "achievement_id": "ilk-bolum",
+        "player_id": oyuncu,
+        "game_id": oyun,
+        "points": 20,
+        "chapter_name": bolum,
+    })
     beceri = SkillAchievement("yuksek-skor", oyuncu, oyun, 30, 100, 1.5)
     sosyal = SocialAchievement("takim-oyunu", oyuncu, oyun, 15, 2, 1)
     for basarim in (hikaye, beceri, sosyal):
@@ -66,6 +72,12 @@ def main() -> None:
 
     servis.revoke_achievement(beceri.achievement_id)
     print("Beceri başarımı geri alındı.")
+
+    rakip = SkillAchievement("rakip-skoru", "oyuncu-2", oyun, 25, 50)
+    servis.add_achievement(rakip)
+    servis.start_progress(rakip.achievement_id)
+    servis.unlock_achievement(rakip.achievement_id, {"score": 70})
+
     print("Liderlik tablosu")
     for sira, (oyuncu_id, toplam) in enumerate(servis.get_top_players(), 1):
         print(AchievementBase.format_leaderboard_row(sira, oyuncu_id, toplam))

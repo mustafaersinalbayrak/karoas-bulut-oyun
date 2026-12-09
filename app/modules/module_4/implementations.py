@@ -62,6 +62,13 @@ class StoryAchievement(AchievementBase):
         if yuzde is not None and yuzde > self.completion_percent:
             self.completion_percent = yuzde
 
+    def to_dict(self) -> dict:
+        return {
+            **super().to_dict(),
+            "chapter_name": self.chapter_name,
+            "completion_percent": self.completion_percent,
+        }
+
     def calculate_awarded_points(self) -> int:
         return self.points if self.status is AchievementStatus.UNLOCKED else 0
 
@@ -106,6 +113,13 @@ class SkillAchievement(AchievementBase):
 
     def check_unlock_condition(self, context: dict) -> bool:
         return _tam_sayi_en_az(context.get("score"), self.target_score)
+
+    def to_dict(self) -> dict:
+        return {
+            **super().to_dict(),
+            "target_score": self.target_score,
+            "difficulty_multiplier": self.difficulty_multiplier,
+        }
 
     def calculate_awarded_points(self) -> int:
         if self.status is not AchievementStatus.UNLOCKED:
@@ -156,6 +170,13 @@ class SocialAchievement(AchievementBase):
         return _tam_sayi_en_az(arkadas_sayisi, self.required_friends) and _tam_sayi_en_az(
             ortak_oturum_sayisi, self.coop_sessions
         )
+
+    def to_dict(self) -> dict:
+        return {
+            **super().to_dict(),
+            "required_friends": self.required_friends,
+            "coop_sessions": self.coop_sessions,
+        }
 
     def calculate_awarded_points(self) -> int:
         return self.points if self.status is AchievementStatus.UNLOCKED else 0

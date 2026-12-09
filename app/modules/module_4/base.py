@@ -5,6 +5,7 @@ from .exceptions import (
     AchievementAlreadyUnlockedError,
     InvalidAchievementIdError,
     InvalidAchievementPointsError,
+    InvalidAchievementRecordError,
     InvalidAchievementStateError,
 )
 
@@ -24,6 +25,8 @@ _SONRAKI_DURUM = {
 
 
 class AchievementBase(ABC):
+    _PUAN_SEVIYELERI = {"Bronz": 1, "Gümüş": 50, "Altın": 100}
+
     def __init__(
         self, achievement_id: str, player_id: str, game_id: str, points: int
     ) -> None:
@@ -87,6 +90,40 @@ class AchievementBase(ABC):
         tam_sayi_mi = isinstance(points, int) and not isinstance(points, bool)
         if not tam_sayi_mi or points <= 0:
             raise InvalidAchievementPointsError("Başarım puanı pozitif bir tam sayı olmalı.")
+
+    @classmethod
+    def get_point_tiers(cls) -> dict[str, int]:
+        return cls._PUAN_SEVIYELERI.copy()
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AchievementBase":
+        if not isinstance(data, dict):
+            raise InvalidAchievementRecordError("Başarım kaydı sözlük olarak verilmeli.")
+
+        alanlar = data.copy()
+        kayitli_durum = alanlar.pop("status", AchievementStatus.LOCKED)
+        try:
+            durum = AchievementStatus(kayitli_durum)
+        except ValueError as hata:
+            raise InvalidAchievementStateError("Kayıtlı başarım durumu geçersiz.") from hata
+
+        try:
+            basarim = cls(**alanlar)
+        except TypeError as hata:
+            raise InvalidAchievementRecordError("Başarım kaydının alanları sınıfla uyuşmuyor.") from hata
+
+        # Yükleme, kayıtlı durumu geri getirir.
+        basarim._durum = durum
+        return basarim
+
+    def to_dict(self) -> dict:
+        return {
+            "achievement_id": self.achievement_id,
+            "player_id": self.player_id,
+            "game_id": self.game_id,
+            "points": self.points,
+            "status": self.status.value,
+        }
 
     @abstractmethod
     def check_unlock_condition(self, context: dict) -> bool:
