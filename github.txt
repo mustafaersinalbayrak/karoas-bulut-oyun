@@ -1,0 +1,9 @@
+Ekip No: 18
+Ekip Adı: Karoas
+GitHub Repo: https://github.com/mustafaersinalbayrak/karoas-bulut-oyun
+
+Ekip Üyeleri:
+1. Ömer Taha Savaş - WarMajor (Modül 1)
+2. Recep İrfan Ergin - recepirfanergin (Modül 2)
+3. Mustafa Ersin Albayrak - mustafaersinalbayrak (Modül 3)
+4. Muhammed Emin Bayraktar - k7llu (Modül 4)
